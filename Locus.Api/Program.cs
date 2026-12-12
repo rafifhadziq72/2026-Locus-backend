@@ -11,6 +11,20 @@ AppContext.SetSwitch("Npgsql.EnableLegacyTimestampBehavior", true);
 var builder = WebApplication.CreateBuilder(args);
 var allowFrontend = "_allowFrontend";
 
+var allowedOriginsRaw = builder.Configuration["ALLOWED_ORIGINS"];
+var allowedOrigins = string.IsNullOrWhiteSpace(allowedOriginsRaw)
+    ? new[] { "http://localhost:5173" }
+    : allowedOriginsRaw
+        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .Select(origin => origin.TrimEnd('/'))
+        .Where(origin => !string.IsNullOrEmpty(origin))
+        .ToArray();
+
+var rawConnectionString =
+    builder.Configuration["DATABASE_URL"]
+    ?? builder.Configuration.GetConnectionString("DefaultConnection");
+var connectionString = NormalizeConnectionString(rawConnectionString);
+
 builder
     .Services.AddControllers()
     .AddJsonOptions(options =>
@@ -26,13 +40,13 @@ builder.Services.AddCors(options =>
         name: allowFrontend,
         policy =>
         {
-            policy.WithOrigins("http://localhost:5173").AllowAnyHeader().AllowAnyMethod();
+            policy.WithOrigins(allowedOrigins).AllowAnyHeader().AllowAnyMethod();
         }
     );
 });
 
 builder.Services.AddDbContext<ApplicationDbContext>(options =>
-    options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection"))
+    options.UseNpgsql(connectionString)
 );
 
 // Identity configuration remains for DB consistency
@@ -57,7 +71,15 @@ builder.Services.AddSwaggerGen(c =>
 
 var app = builder.Build();
 
-if (app.Environment.IsDevelopment())
+var enableSwagger =
+    app.Environment.IsDevelopment()
+    || string.Equals(
+        builder.Configuration["ENABLE_SWAGGER"],
+        "true",
+        StringComparison.OrdinalIgnoreCase
+    );
+
+if (enableSwagger)
 {
     app.UseSwagger();
     app.UseSwaggerUI(c =>
@@ -73,11 +95,12 @@ app.UseCors(allowFrontend);
 // app.UseAuthentication();
 // app.UseAuthorization();
 
-if (!app.Environment.IsDevelopment())
+if (!app.Environment.IsDevelopment() && string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PORT")))
 {
     app.UseHttpsRedirection();
 }
 
+app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 app.MapControllers();
 
 using (var scope = app.Services.CreateScope())
@@ -86,14 +109,73 @@ using (var scope = app.Services.CreateScope())
     try
     {
         var context = services.GetRequiredService<ApplicationDbContext>();
+        context.Database.Migrate();
         // FIXED: Using your actual method name "SeedRooms"
         DatabaseSeeder.SeedRooms(context);
     }
     catch (Exception ex)
     {
         var logger = services.GetRequiredService<ILogger<Program>>();
-        logger.LogError(ex, "An error occurred while seeding the database.");
+        logger.LogError(ex, "An error occurred while migrating or seeding the database.");
     }
 }
 
 app.Run();
+
+static string? NormalizeConnectionString(string? raw)
+{
+    if (string.IsNullOrWhiteSpace(raw))
+    {
+        return raw;
+    }
+
+    if (
+        !raw.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase)
+        && !raw.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase)
+    )
+    {
+        return raw;
+    }
+
+    var uri = new Uri(raw);
+    var csb = new Npgsql.NpgsqlConnectionStringBuilder
+    {
+        Host = uri.Host,
+        Port = uri.Port > 0 ? uri.Port : 5432,
+        Database = uri.AbsolutePath.TrimStart('/'),
+    };
+
+    if (!string.IsNullOrEmpty(uri.UserInfo))
+    {
+        var userInfoParts = uri.UserInfo.Split(':', 2);
+        csb.Username = Uri.UnescapeDataString(userInfoParts[0]);
+        if (userInfoParts.Length > 1)
+        {
+            csb.Password = Uri.UnescapeDataString(userInfoParts[1]);
+        }
+    }
+
+    var sslMode = Npgsql.SslMode.Require;
+    if (!string.IsNullOrEmpty(uri.Query))
+    {
+        foreach (var pair in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var kv = pair.Split('=', 2);
+            if (kv.Length == 2 && string.Equals(kv[0], "sslmode", StringComparison.OrdinalIgnoreCase))
+            {
+                var modeValue = Uri.UnescapeDataString(kv[1]);
+                if (string.Equals(modeValue, "disable", StringComparison.OrdinalIgnoreCase))
+                {
+                    sslMode = Npgsql.SslMode.Disable;
+                }
+                else if (string.Equals(modeValue, "require", StringComparison.OrdinalIgnoreCase))
+                {
+                    sslMode = Npgsql.SslMode.Require;
+                }
+            }
+        }
+    }
+
+    csb.SslMode = sslMode;
+    return csb.ConnectionString;
+}
